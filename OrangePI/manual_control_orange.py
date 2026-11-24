@@ -4,6 +4,16 @@ import cv2
 import numpy as np
 import threading
 import time
+from ultralytics import YOLO
+
+MODEL_PATH = 'best.pt'
+try:
+    model = YOLO(MODEL_PATH)
+    print(f"Модель YOLO загружена: {MODEL_PATH}")
+    print(f"Классы: {model.names}")
+except Exception as e:
+    print(f"Ошибка загрузки модели YOLO: {e}")
+    exit(1)
 
 HOST = '0.0.0.0'
 PORT = 5000
@@ -82,17 +92,28 @@ def handle_client(client_socket):
 
 
 def stream_video(client_socket):
-    """Отправляет видео. Именно этот поток закрывает сокет в finally."""
+    """Отправляет видео с нарисованными рамками. Именно этот поток закрывает сокет в finally."""
     try:
         while True:
             ret, frame = cap.read()
             if not ret:
                 time.sleep(0.1)
                 continue
+
+            # --- YOLO инференс ---
+            try:
+                results = model(frame, verbose=False)
+                frame = results[0].plot()  # рисует рамки, метки, уверенность
+            except Exception as e:
+                # если инференс упал — отправляем кадр без разметки, не рвём поток
+                print(f"Ошибка инференса: {e}")
+
+            # --- Кодирование и отправка ---
             _, buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
             data = buffer.tobytes()
             client_socket.sendall(len(data).to_bytes(4, 'big'))
             client_socket.sendall(data)
+
     except (BrokenPipeError, ConnectionResetError, OSError) as e:
         print(f"Соединение потеряно: {e}")
     except Exception as e:
@@ -105,7 +126,9 @@ def stream_video(client_socket):
             pass
 
 
-# --- Сервер ---
+# ============================================================
+# СЕРВЕР
+# ============================================================
 server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 server.bind((HOST, PORT))
