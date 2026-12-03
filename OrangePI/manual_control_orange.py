@@ -16,14 +16,12 @@ PORT = 5000
 ARDUINO_PORT = '/dev/ttyACM0'
 BAUD = 9600
 
-MODEL_PATH = 'best.pt'          # положите best.pt рядом со скриптом
-INFER_EVERY = 10                # инференс раз в N кадров (Вариант А)
-DROP_BEFORE_READ = 3            # сколько кадров сбрасывать перед чтением (свежесть)
+MODEL_PATH = 'best.pt'
+INFER_EVERY = 10                # инференс раз в N кадров
+DROP_BEFORE_READ = 1            # сброс буфера камеры перед чтением
 JPEG_QUALITY = 70
-
-# Размер, к которому паддим кадр перед инференсом.
-# Модель обучена на 640x640 — сохраняем квадрат, чтобы не искажать пропорции.
-MODEL_INPUT = 640
+CONF_THRESHOLD = 0.1
+IMGSZ = 320                     # уменьшено для скорости на CPU
 
 
 # ============================================================
@@ -62,48 +60,28 @@ except Exception as e:
     print(f"Ошибка загрузки модели YOLO: {e}")
     exit(1)
 
+last_names = model.names
+
 
 # ============================================================
 # ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
 # ============================================================
-def pad_to_square(frame, target=MODEL_INPUT):
-    """
-    Вписывает кадр в квадрат target×target с сохранением пропорций
-    (чёрные поля сверху/снизу или слева/справа).
-    Возвращает (square, y_off, x_off, h, w) — чтобы потом обрезать обратно.
-    """
-    h, w = frame.shape[:2]
-
-    # масштаб, чтобы кадр влез в target×target с сохранением пропорций
-    scale = min(target / w, target / h)
-    new_w = int(round(w * scale))
-    new_h = int(round(h * scale))
-
-    resized = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-
-    square = np.zeros((target, target, 3), dtype=np.uint8)
-    y_off = (target - new_h) // 2
-    x_off = (target - new_w) // 2
-    square[y_off:y_off + new_h, x_off:x_off + new_w] = resized
-
-    return square, y_off, x_off, new_h, new_w
-
-
-def unpad(annotated_square, y_off, x_off, h, w, orig_h, orig_w):
-    """
-    Вырезает размеченную область из квадрата и возвращает её
-    к исходному размеру кадра (orig_h × orig_w).
-    """
-    cropped = annotated_square[y_off:y_off + h, x_off:x_off + w]
-    return cv2.resize(cropped, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
-
-
 def send_to_arduino(cmd):
     try:
         ser.write((cmd + '\n').encode())
         print(f"-> Arduino: {cmd}")
     except Exception as e:
         print(f"Ошибка отправки: {e}")
+
+
+def draw_cached(frame, boxes, names):
+    """Рисует сохранённые рамки на кадре."""
+    for (x1, y1, x2, y2, cls_id, conf) in boxes:
+        label = f"{names[cls_id]}: {conf:.2f}"
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+        cv2.putText(frame, label, (x1, max(y1 - 6, 12)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2, cv2.LINE_AA)
+    return frame
 
 
 # ============================================================
@@ -153,75 +131,94 @@ def handle_client(client_socket):
 
 
 # ============================================================
-# ОТПРАВКА ВИДЕО С ИНФЕРЕНСОМ (Вариант А + паддинг)
+# ОТПРАВКА ВИДЕО С ИНФЕРЕНСОМ
 # ============================================================
 def stream_video(client_socket):
     """
-    Отправляет видео. Инференс выполняется раз в INFER_EVERY кадров,
-    между инференсами отправляется последний размеченный кадр.
-    Перед каждым чтением буфер камеры сбрасывается (DROP_BEFORE_READ),
-    чтобы не копить устаревшие кадры и не создавать задержку.
-    Именно этот поток закрывает сокет в finally.
+    Отправляет видео. Инференс — раз в INFER_EVERY кадров.
+    Рамки кэшируются и рисуются на каждом кадре.
+    При разрыве соединения выходит из цикла, НЕ закрывая сервер.
     """
     frame_counter = 0
-    last_out = None
+    infer_count = 0
+    sent_count = 0
+    last_boxes = []
 
     try:
         while True:
-            # --- сброс буфера камеры: читаем всегда свежий кадр ---
+            # --- сброс буфера камеры ---
             for _ in range(DROP_BEFORE_READ):
                 cap.grab()
 
             ret, frame = cap.read()
-            if not ret:
+            if not ret or frame is None:
                 time.sleep(0.05)
                 continue
 
             frame_counter += 1
 
             # --- инференс раз в INFER_EVERY кадров ---
-            if frame_counter % INFER_EVERY == 0 or last_out is None:
-                orig_h, orig_w = frame.shape[:2]
-
-                square, y_off, x_off, new_h, new_w = pad_to_square(frame)
-
+            if frame_counter % INFER_EVERY == 0 or not last_boxes:
                 try:
-                    results = model(square, verbose=False)
-                    annotated_square = results[0].plot()
-                    last_out = unpad(
-                        annotated_square,
-                        y_off, x_off, new_h, new_w,
-                        orig_h, orig_w
-                    )
+                    t0 = time.time()
+                    results = model(frame, conf=CONF_THRESHOLD,
+                                    imgsz=IMGSZ, verbose=False)
+                    dt = time.time() - t0
+                    infer_count += 1
+                    r = results[0]
+                    last_boxes = []
+                    for box in r.boxes:
+                        x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                        cls_id = int(box.cls[0].item())
+                        conf = float(box.conf[0].item())
+                        last_boxes.append((x1, y1, x2, y2, cls_id, conf))
+                    print(f"[infer {infer_count}] {dt:.2f}s, detections: {len(last_boxes)}")
                 except Exception as e:
                     print(f"Ошибка инференса: {e}")
-                    last_out = frame
-            else:
-                # между инференсами показываем последний размеченный кадр
-                last_out = last_out
 
-            # --- кодирование и отправка ---
-            _, buffer = cv2.imencode(
-                '.jpg', last_out, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]
+            # --- отрисовка кэшированных рамок на свежем кадре ---
+            try:
+                out_frame = draw_cached(frame.copy(), last_boxes, last_names)
+            except Exception as e:
+                print(f"Ошибка отрисовки: {e}")
+                out_frame = frame
+
+            # --- кодирование ---
+            ok, buffer = cv2.imencode(
+                '.jpg', out_frame, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]
             )
-            data = buffer.tobytes()
-            client_socket.sendall(len(data).to_bytes(4, 'big'))
-            client_socket.sendall(data)
+            if not ok:
+                print("imencode failed")
+                continue
 
-    except (BrokenPipeError, ConnectionResetError, OSError) as e:
-        print(f"Соединение потеряно: {e}")
+            # --- отправка с защитой от разрыва ---
+            data = buffer.tobytes()
+            try:
+                client_socket.sendall(len(data).to_bytes(4, 'big'))
+                client_socket.sendall(data)
+            except (BrokenPipeError, ConnectionResetError) as e:
+                print(f"Клиент отключился: {e}")
+                break
+            except OSError as e:
+                print(f"Ошибка сокета: {e}")
+                break
+
+            sent_count += 1
+            if sent_count % 60 == 0:
+                print(f"sent: {sent_count} frames")
+
     except Exception as e:
         print(f"Ошибка видео: {e}")
     finally:
         try:
             client_socket.close()
-            print("Сокет закрыт.")
+            print("Сокет клиента закрыт.")
         except Exception:
             pass
 
 
 # ============================================================
-# СЕРВЕР
+# СЕРВЕР — принимает новые подключения в цикле
 # ============================================================
 server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -229,8 +226,15 @@ server.bind((HOST, PORT))
 server.listen(1)
 print(f"Сервер запущен на {HOST}:{PORT}. Ожидание подключения...")
 
-client_sock, addr = server.accept()
-print(f"Подключен клиент: {addr}")
-
-threading.Thread(target=handle_client, args=(client_sock,), daemon=True).start()
-stream_video(client_sock)
+try:
+    while True:
+        client_sock, addr = server.accept()
+        print(f"Подключен клиент: {addr}")
+        threading.Thread(target=handle_client, args=(client_sock,), daemon=True).start()
+        stream_video(client_sock)
+        print("Клиент отключён, ждём следующего...")
+except KeyboardInterrupt:
+    print("\nСервер остановлен.")
+finally:
+    server.close()
+    cap.release()

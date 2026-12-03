@@ -7,75 +7,124 @@ import time
 import tkinter as tk
 from PIL import Image, ImageTk
 
+
+# ============================================================
+# КОНФИГУРАЦИЯ
+# ============================================================
 ORANGE_PI_IP = '192.168.1.38'
 PORT = 5000
+CAM_STEP = 10
 
-# ============ ПОДКЛЮЧЕНИЕ ============
+MAX_FRAME_SIZE = 10_000_000
+RECONNECT_INITIAL = 1.0
+RECONNECT_MAX = 10.0
+
+
+# ============================================================
+# ПОДКЛЮЧЕНИЕ
+# ============================================================
+stop_event = threading.Event()
 client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-try:
+client_lock = threading.Lock()
+
+
+def connect():
     client.connect((ORANGE_PI_IP, PORT))
     print(f"Подключено к Orange Pi {ORANGE_PI_IP}:{PORT}")
+
+
+try:
+    connect()
 except Exception as e:
     print(f"Ошибка подключения: {e}")
     exit(1)
 
-stop_event = threading.Event()
 
-# Углы камеры
 cam_pan = 90
 cam_tilt = 90
-CAM_STEP = 10
-
-# Режим: 'manual' или 'auto'
 current_mode = 'manual'
 
 
+# ============================================================
+# ОТПРАВКА КОМАНД
+# ============================================================
 def send_command(cmd):
     try:
-        client.sendall(cmd.encode())
+        with client_lock:
+            client.sendall(cmd.encode())
     except Exception as e:
-        print(f"Ошибка отправки: {e}")
+        print(f"Ошибка отправки команды '{cmd}': {e}")
 
 
-# ============ ПРИЁМ ВИДЕО ============
+# ============================================================
+# ПРИЁМ ВИДЕО — надёжное чтение + переподключение
+# ============================================================
 latest_frame = None
 frame_lock = threading.Lock()
 
 
+def recv_exact(sock, n):
+    data = b''
+    while len(data) < n:
+        packet = sock.recv(n - len(data))
+        if not packet:
+            raise ConnectionError("Соединение закрыто")
+        data += packet
+    return data
+
+
 def receive_video():
-    global latest_frame
+    global latest_frame, client
+    frame_count = 0
+    reconnect_delay = RECONNECT_INITIAL
+
     while not stop_event.is_set():
         try:
-            client.settimeout(1.0)
-            raw_size = client.recv(4)
-            if not raw_size:
-                print("Соединение закрыто сервером")
-                break
+            client.settimeout(2.0)
+
+            raw_size = recv_exact(client, 4)
             size = int.from_bytes(raw_size, 'big')
-            if size <= 0 or size > 10_000_000:
-                print(f"Некорректный размер кадра: {size}")
-                break
 
-            data = b''
-            while len(data) < size and not stop_event.is_set():
-                packet = client.recv(size - len(data))
-                if not packet:
-                    break
-                data += packet
+            if size <= 0 or size > MAX_FRAME_SIZE:
+                print(f"Некорректный размер кадра: {size}, переподключаюсь")
+                raise ConnectionError("рассинхронизация")
 
-            if len(data) != size:
-                continue
-
+            data = recv_exact(client, size)
             frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+
             if frame is not None:
                 with frame_lock:
                     latest_frame = frame
+                frame_count += 1
+                if frame_count % 30 == 0:
+                    print(f"received: {frame_count}")
+                reconnect_delay = RECONNECT_INITIAL   # успех — сбрасываем задержку
+
         except socket.timeout:
             continue
-        except OSError:
-            break
+        except (ConnectionError, OSError) as e:
+            print(f"receive_video: {e}")
+            if stop_event.is_set():
+                return
+
+            time.sleep(reconnect_delay)
+            reconnect_delay = min(reconnect_delay * 2, RECONNECT_MAX)
+
+            try:
+                with client_lock:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+                    client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                connect()
+                print("Переподключено, продолжаем приём")
+                continue
+            except Exception as ex:
+                print(f"Не удалось переподключиться: {ex}")
+                continue
         except Exception as e:
-            print(f"Ошибка видео (продолжаем): {e}")
+            print(f"receive_video error: {e}")
             time.sleep(0.1)
             continue
 
@@ -83,16 +132,15 @@ def receive_video():
 threading.Thread(target=receive_video, daemon=True).start()
 
 
-# ============ АВТОМАТИЧЕСКИЙ РЕЖИМ ============
+# ============================================================
+# АВТОМАТИЧЕСКИЙ РЕЖИМ (заготовка)
+# ============================================================
 def auto_mode_loop():
-    """Простая заготовка авторежима: едет вперёд, если перед камерой нет крупного объекта.
-    Замените логику на свою (объезд препятствий, слежение за объектом и т.д.)."""
     while not stop_event.is_set():
         if current_mode != 'auto':
             time.sleep(0.2)
             continue
 
-        # Заготовка: едем вперёд
         send_command('W')
         time.sleep(0.5)
         send_command('Z')
@@ -102,7 +150,9 @@ def auto_mode_loop():
 threading.Thread(target=auto_mode_loop, daemon=True).start()
 
 
-# ============ РУЧНОЕ УПРАВЛЕНИЕ ============
+# ============================================================
+# РУЧНОЕ УПРАВЛЕНИЕ
+# ============================================================
 def manual_control_loop():
     last_state = {'W': False, 'S': False, 'A': False, 'D': False}
     last_q = last_e = last_z = last_c = False
@@ -188,21 +238,22 @@ def manual_control_loop():
 threading.Thread(target=manual_control_loop, daemon=True).start()
 
 
-# ============ GUI ============
+# ============================================================
+# GUI
+# ============================================================
 root = tk.Tk()
 root.title("Управление роботом")
 root.geometry("900x600")
 
-# Левая часть — видео
 video_label = tk.Label(root, bg='black')
 video_label.pack(side=tk.LEFT, padx=10, pady=10, fill=tk.BOTH, expand=True)
 
-# Правая часть — панель управления
 panel = tk.Frame(root, width=220, bg='#f0f0f0')
 panel.pack(side=tk.RIGHT, fill=tk.Y, padx=10, pady=10)
 panel.pack_propagate(False)
 
-mode_label = tk.Label(panel, text="Режим: РУЧНОЙ", font=('Arial', 12, 'bold'), bg='#f0f0f0')
+mode_label = tk.Label(panel, text="Режим: РУЧНОЙ",
+                      font=('Arial', 12, 'bold'), bg='#f0f0f0')
 mode_label.pack(pady=(10, 20))
 
 
@@ -210,7 +261,7 @@ def set_manual():
     global current_mode
     current_mode = 'manual'
     mode_label.config(text="Режим: РУЧНОЙ", fg='black')
-    send_command('Z')  # на всякий случай стоп
+    send_command('Z')
 
 
 def set_auto():
@@ -240,17 +291,25 @@ hint.pack(pady=20, anchor='w')
 
 
 def update_frame():
-    if not stop_event.is_set():
-        with frame_lock:
-            frame = latest_frame
-        if frame is not None:
+    if stop_event.is_set():
+        return
+
+    with frame_lock:
+        frame = latest_frame
+
+    if frame is not None:
+        try:
             img = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             img = Image.fromarray(img)
             img = img.resize((640, 480), Image.LANCZOS)
             imgtk = ImageTk.PhotoImage(image=img)
             video_label.imgtk = imgtk
             video_label.configure(image=imgtk)
-        root.after(30, update_frame)
+        except Exception as e:
+            print(f"update_frame error: {e}")
+
+    # ВСЕГДА планируем следующий вызов
+    root.after(30, update_frame)
 
 
 def on_close():
@@ -267,14 +326,18 @@ update_frame()
 root.mainloop()
 
 
-# ============ ЗАВЕРШЕНИЕ ============
+# ============================================================
+# ЗАВЕРШЕНИЕ
+# ============================================================
 stop_event.set()
 try:
-    client.shutdown(socket.SHUT_RDWR)
+    with client_lock:
+        client.shutdown(socket.SHUT_RDWR)
 except Exception:
     pass
 try:
-    client.close()
+    with client_lock:
+        client.close()
 except Exception:
     pass
 cv2.destroyAllWindows()
