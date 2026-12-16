@@ -4,8 +4,9 @@ import cv2
 import numpy as np
 import threading
 import time
+import torch
 
-from ultralytics import YOLO
+from ultralytics import YOLO  # оставляем для совместимости, но не используем для загрузки
 
 
 # ============================================================
@@ -16,12 +17,12 @@ PORT = 5000
 ARDUINO_PORT = '/dev/ttyACM0'
 BAUD = 9600
 
-MODEL_PATH = 'best.pt'
+MODEL_PATH = 'best.pt'          # ваш обученный YOLOv5 best.pt
 INFER_EVERY = 10                # инференс раз в N кадров
 DROP_BEFORE_READ = 1            # сброс буфера камеры перед чтением
 JPEG_QUALITY = 70
 CONF_THRESHOLD = 0.1
-IMGSZ = 320                     # уменьшено для скорости на CPU
+IMGSZ = 320                     # размер входа для YOLOv5
 
 
 # ============================================================
@@ -50,14 +51,19 @@ if not cap.isOpened():
 
 
 # ============================================================
-# YOLO
+# YOLOv5 — ЗАГРУЗКА ЧЕРЕЗ torch.hub
 # ============================================================
 try:
-    model = YOLO(MODEL_PATH)
-    print(f"Модель YOLO загружена: {MODEL_PATH}")
+    print(f"Загрузка YOLOv5 модели: {MODEL_PATH}")
+    model = torch.hub.load('ultralytics/yolov5', 'custom', path=MODEL_PATH, source='local')
+    model.conf = CONF_THRESHOLD   # порог уверенности задаётся у модели
+    model.iou = 0.45
+    model.classes = None          # все классы
+    model.max_det = 100
+    print(f"Модель YOLOv5 загружена: {MODEL_PATH}")
     print(f"Классы: {model.names}")
 except Exception as e:
-    print(f"Ошибка загрузки модели YOLO: {e}")
+    print(f"Ошибка загрузки модели YOLOv5: {e}")
     exit(1)
 
 last_names = model.names
@@ -88,7 +94,6 @@ def draw_cached(frame, boxes, names):
 # ОБРАБОТКА КОМАНД ОТ КОМПЬЮТЕРА
 # ============================================================
 def handle_client(client_socket):
-    """Принимает команды от компьютера. Сокет НЕ закрывает — это делает stream_video."""
     while True:
         try:
             data = client_socket.recv(1024).decode().strip()
@@ -131,14 +136,9 @@ def handle_client(client_socket):
 
 
 # ============================================================
-# ОТПРАВКА ВИДЕО С ИНФЕРЕНСОМ
+# ОТПРАВКА ВИДЕО С ИНФЕРЕНСОМ YOLOv5
 # ============================================================
 def stream_video(client_socket):
-    """
-    Отправляет видео. Инференс — раз в INFER_EVERY кадров.
-    Рамки кэшируются и рисуются на каждом кадре.
-    При разрыве соединения выходит из цикла, НЕ закрывая сервер.
-    """
     frame_counter = 0
     infer_count = 0
     sent_count = 0
@@ -146,7 +146,6 @@ def stream_video(client_socket):
 
     try:
         while True:
-            # --- сброс буфера камеры ---
             for _ in range(DROP_BEFORE_READ):
                 cap.grab()
 
@@ -157,21 +156,22 @@ def stream_video(client_socket):
 
             frame_counter += 1
 
-            # --- инференс раз в INFER_EVERY кадров ---
+            # --- инференс YOLOv5 раз в INFER_EVERY кадров ---
             if frame_counter % INFER_EVERY == 0 or not last_boxes:
                 try:
                     t0 = time.time()
-                    results = model(frame, conf=CONF_THRESHOLD,
-                                    imgsz=IMGSZ, verbose=False)
+                    results = model(frame, size=IMGSZ)   # YOLOv5: size=, а не imgsz=
                     dt = time.time() - t0
                     infer_count += 1
-                    r = results[0]
+
+                    # YOLOv5: results.xyxy[0] — тензор (N, 6): x1,y1,x2,y2,conf,cls
                     last_boxes = []
-                    for box in r.boxes:
-                        x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-                        cls_id = int(box.cls[0].item())
-                        conf = float(box.conf[0].item())
+                    for det in results.xyxy[0]:
+                        x1, y1, x2, y2 = map(int, det[:4].tolist())
+                        conf = float(det[4].item())
+                        cls_id = int(det[5].item())
                         last_boxes.append((x1, y1, x2, y2, cls_id, conf))
+
                     print(f"[infer {infer_count}] {dt:.2f}s, detections: {len(last_boxes)}")
                 except Exception as e:
                     print(f"Ошибка инференса: {e}")
