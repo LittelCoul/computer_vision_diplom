@@ -55,7 +55,7 @@ if not cap.isOpened():
 # ============================================================
 try:
     print(f"Загрузка YOLOv5 модели: {MODEL_PATH}")
-    model = torch.hub.load('ultralytics/yolov5', 'custom', path=MODEL_PATH, source='local')
+    model = torch.hub.load('/root/computer_vision_diplom/OrangePI/yolov5', 'custom', path=MODEL_PATH, source='local')
     model.conf = CONF_THRESHOLD   # порог уверенности задаётся у модели
     model.iou = 0.45
     model.classes = None          # все классы
